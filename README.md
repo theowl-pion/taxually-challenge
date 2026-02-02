@@ -159,3 +159,16 @@ Creates and manages exchange rate provider instances:
 - `ExchangeRate` - Represents a single exchange rate record with date, currency, source, frequency, and rate value
 - `PeggedCurrency` - Defines fixed exchange rate relationships between currencies
 - `Country` - Contains country information including currency associations and EU membership dates
+
+---
+
+## Refactoring Notes
+
+This codebase has been refactored to address the business requirements outlined above. For detailed documentation of the changes, including:
+
+- Problems identified in the original implementation
+- Solutions implemented
+- How the changes address each business requirement
+- Files modified and test results
+
+See **[CHANGES.md](./CHANGES.md)** for the complete refactoring documentation.

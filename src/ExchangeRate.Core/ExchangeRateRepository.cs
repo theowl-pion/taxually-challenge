@@ -19,7 +19,16 @@ namespace ExchangeRate.Core
         /// </summary>
         private static readonly Dictionary<string, CurrencyTypes> CurrencyMapping;
 
-        private readonly Dictionary<(ExchangeRateSources, ExchangeRateFrequencies), Dictionary<CurrencyTypes, Dictionary<DateTime, decimal>>> _fxRatesBySourceFrequencyAndCurrency;
+        /// <summary>
+        /// Composite key for the flat rate cache.
+        /// </summary>
+        private readonly record struct RateKey(
+            ExchangeRateSources Source,
+            ExchangeRateFrequencies Frequency,
+            CurrencyTypes Currency,
+            DateTime Date);
+
+        private readonly Dictionary<RateKey, decimal> _rateCache = new();
         private Dictionary<(ExchangeRateSources, ExchangeRateFrequencies), DateTime> _minFxDateBySourceAndFrequency;
         private readonly Dictionary<CurrencyTypes, PeggedCurrency> _peggedCurrencies;
 
@@ -45,13 +54,47 @@ namespace ExchangeRate.Core
             }).ToDictionary(x => x, _ => DateTime.MaxValue);
         }
 
+        private static IEnumerable<ExchangeRateFrequencies> GetSupportedFrequencies(IExchangeRateProvider provider)
+        {
+            if (provider is IDailyExchangeRateProvider) yield return ExchangeRateFrequencies.Daily;
+            if (provider is IMonthlyExchangeRateProvider) yield return ExchangeRateFrequencies.Monthly;
+            if (provider is IWeeklyExchangeRateProvider) yield return ExchangeRateFrequencies.Weekly;
+            if (provider is IBiWeeklyExchangeRateProvider) yield return ExchangeRateFrequencies.BiWeekly;
+        }
+
+        private static IEnumerable<Entities.ExchangeRate> GetHistoricalRates(
+            IExchangeRateProvider provider, DateTime from, DateTime to, ExchangeRateFrequencies frequency)
+        {
+            return frequency switch
+            {
+                ExchangeRateFrequencies.Daily when provider is IDailyExchangeRateProvider p
+                    => p.GetHistoricalDailyFxRates(from, to),
+                ExchangeRateFrequencies.Monthly when provider is IMonthlyExchangeRateProvider p
+                    => p.GetHistoricalMonthlyFxRates(from, to),
+                ExchangeRateFrequencies.Weekly when provider is IWeeklyExchangeRateProvider p
+                    => p.GetHistoricalWeeklyFxRates(from, to),
+                ExchangeRateFrequencies.BiWeekly when provider is IBiWeeklyExchangeRateProvider p
+                    => p.GetHistoricalBiWeeklyFxRates(from, to),
+                _ => Enumerable.Empty<Entities.ExchangeRate>()
+            };
+        }
+
+        private static IEnumerable<Entities.ExchangeRate> GetLatestRates(IExchangeRateProvider provider)
+        {
+            var rates = new List<Entities.ExchangeRate>();
+            if (provider is IDailyExchangeRateProvider p1) rates.AddRange(p1.GetDailyFxRates());
+            if (provider is IMonthlyExchangeRateProvider p2) rates.AddRange(p2.GetMonthlyFxRates());
+            if (provider is IWeeklyExchangeRateProvider p3) rates.AddRange(p3.GetWeeklyFxRates());
+            if (provider is IBiWeeklyExchangeRateProvider p4) rates.AddRange(p4.GetBiWeeklyFxRates());
+            return rates;
+        }
+
         public ExchangeRateRepository(IExchangeRateDataStore dataStore, ILogger<ExchangeRateRepository> logger, IExchangeRateProviderFactory exchangeRateSourceFactory)
         {
             _dataStore = dataStore ?? throw new ArgumentNullException(nameof(dataStore));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _exchangeRateSourceFactory = exchangeRateSourceFactory ?? throw new ArgumentNullException(nameof(exchangeRateSourceFactory));
 
-            _fxRatesBySourceFrequencyAndCurrency = new Dictionary<(ExchangeRateSources, ExchangeRateFrequencies), Dictionary<CurrencyTypes, Dictionary<DateTime, decimal>>>();
             ResetMinFxDates();
 
             _peggedCurrencies = _dataStore.GetPeggedCurrencies()
@@ -60,7 +103,6 @@ namespace ExchangeRate.Core
 
         internal ExchangeRateRepository(IEnumerable<Entities.ExchangeRate> rates, IExchangeRateProviderFactory exchangeRateSourceFactory)
         {
-            _fxRatesBySourceFrequencyAndCurrency = new Dictionary<(ExchangeRateSources, ExchangeRateFrequencies), Dictionary<CurrencyTypes, Dictionary<DateTime, decimal>>>();
             ResetMinFxDates();
 
             LoadRates(rates);
@@ -138,20 +180,7 @@ namespace ExchangeRate.Core
                 try
                 {
                     var provider = _exchangeRateSourceFactory.GetExchangeRateProvider(source);
-
-                    var rates = new List<Entities.ExchangeRate>();
-
-                    if (provider is IDailyExchangeRateProvider dailyProvider)
-                        rates.AddRange(dailyProvider.GetDailyFxRates().ToList());
-
-                    if (provider is IMonthlyExchangeRateProvider monthlyProvider)
-                        rates.AddRange(monthlyProvider.GetMonthlyFxRates().ToList());
-
-                    if (provider is IWeeklyExchangeRateProvider weeklyProvider)
-                        rates.AddRange(weeklyProvider.GetWeeklyFxRates().ToList());
-
-                    if (provider is IBiWeeklyExchangeRateProvider biWeeklyProvider)
-                        rates.AddRange(biWeeklyProvider.GetBiWeeklyFxRates().ToList());
+                    var rates = GetLatestRates(provider).ToList();
 
                     if (rates.Any())
                     {
@@ -184,31 +213,12 @@ namespace ExchangeRate.Core
             foreach (var source in exchangeRateSources ?? _exchangeRateSourceFactory.ListExchangeRateSources())
             {
                 var provider = _exchangeRateSourceFactory.GetExchangeRateProvider(source);
-                if (provider is IDailyExchangeRateProvider &&
-                    !EnsureMinimumDateRange(minDate, source, ExchangeRateFrequencies.Daily))
+                foreach (var frequency in GetSupportedFrequencies(provider))
                 {
-                    result = false;
-                }
-
-                if (provider is IMonthlyExchangeRateProvider &&
-                    !EnsureMinimumDateRange(minDate, source, ExchangeRateFrequencies.Monthly))
-                {
-                    result = false;
-                }
-
-                if (provider is IWeeklyExchangeRateProvider &&
-                    !EnsureMinimumDateRange(minDate, source, ExchangeRateFrequencies.Weekly))
-                {
-                    result = false;
-                }
-
-                if (provider is IBiWeeklyExchangeRateProvider &&
-                    !EnsureMinimumDateRange(minDate, source, ExchangeRateFrequencies.BiWeekly))
-                {
-                    result = false;
+                    if (!EnsureMinimumDateRange(minDate, source, frequency))
+                        result = false;
                 }
             }
-
             return result;
         }
 
@@ -256,37 +266,11 @@ namespace ExchangeRate.Core
 
         private bool UpdateRates(IExchangeRateProvider provider, DateTime minDate, DateTime minFxDate, ExchangeRateSources source, ExchangeRateFrequencies frequency)
         {
-            var itemsToSave = new List<Entities.ExchangeRate>();
-
             // Ensure dates are in the correct chronological order (from <= to)
             var from = minDate <= minFxDate ? minDate : minFxDate;
             var to = minDate <= minFxDate ? minFxDate : minDate;
 
-            switch (frequency)
-            {
-                case ExchangeRateFrequencies.Daily:
-                    if (provider is not IDailyExchangeRateProvider dailyProvider)
-                        throw new ExchangeRateException($"Provider {provider} does not support frequency {frequency}");
-                    itemsToSave.AddRange(dailyProvider.GetHistoricalDailyFxRates(from, to).ToList());
-                    break;
-                case ExchangeRateFrequencies.Monthly:
-                    if (provider is not IMonthlyExchangeRateProvider monthlyProvider)
-                        throw new ExchangeRateException($"Provider {provider} does not support frequency {frequency}");
-                    itemsToSave.AddRange(monthlyProvider.GetHistoricalMonthlyFxRates(from, to).ToList());
-                    break;
-                case ExchangeRateFrequencies.Weekly:
-                    if (provider is not IWeeklyExchangeRateProvider weeklyProvider)
-                        throw new ExchangeRateException($"Provider {provider} does not support frequency {frequency}");
-                    itemsToSave.AddRange(weeklyProvider.GetHistoricalWeeklyFxRates(from, to).ToList());
-                    break;
-                case ExchangeRateFrequencies.BiWeekly:
-                    if (provider is not IBiWeeklyExchangeRateProvider biweeklyProvider)
-                        throw new ExchangeRateException($"Provider {provider} does not support frequency {frequency}");
-                    itemsToSave.AddRange(biweeklyProvider.GetHistoricalBiWeeklyFxRates(from, to).ToList());
-                    break;
-                default:
-                    throw new ExchangeRateException($"Unsupported frequency: {frequency}");
-            }
+            var itemsToSave = GetHistoricalRates(provider, from, to, frequency).ToList();
 
             if (itemsToSave.Count == 0)
             {
@@ -348,38 +332,34 @@ namespace ExchangeRate.Core
         }
 
         /// <summary>
-        /// Adds exchange rates to the FX rate dictionaries.
-        /// It should be called to every currency-date pairs once.
+        /// Adds or updates an exchange rate in the cache.
+        /// Returns true if the cache was modified (rate added or updated), false if unchanged.
         /// </summary>
         private bool AddRateToDictionaries(Entities.ExchangeRate item)
         {
-            var currency = item.CurrencyId!.Value;
-            var date = item.Date!.Value;
-            var source = item.Source!.Value;
-            var frequency = item.Frequency!.Value;
+            var key = new RateKey(
+                item.Source!.Value,
+                item.Frequency!.Value,
+                item.CurrencyId!.Value,
+                item.Date!.Value);
             var newRate = item.Rate!.Value;
 
-            if (!_fxRatesBySourceFrequencyAndCurrency.TryGetValue((source, frequency), out var currenciesBySource))
-                _fxRatesBySourceFrequencyAndCurrency.Add((source, frequency), currenciesBySource = new Dictionary<CurrencyTypes, Dictionary<DateTime, decimal>>());
-
-            if (!currenciesBySource.TryGetValue(currency, out var datesByCurrency))
-                currenciesBySource.Add(currency, datesByCurrency = new Dictionary<DateTime, decimal>());
-
-            if (datesByCurrency.TryGetValue(date, out var savedRate))
+            if (_rateCache.TryGetValue(key, out var savedRate))
             {
-                if (decimal.Round(newRate, Entities.ExchangeRate.Precision) != decimal.Round(savedRate, Entities.ExchangeRate.Precision))
+                if (decimal.Round(newRate, Entities.ExchangeRate.Precision)
+                    != decimal.Round(savedRate, Entities.ExchangeRate.Precision))
                 {
-                    _logger.LogError("Saved exchange rate differs from new value. Currency: {currency}. Saved rate: {savedRate}. New rate: {newRate}. Source: {source}. Frequency: {frequency}", currency, savedRate, newRate, source, frequency);
-                    throw new ExchangeRateException($"_fxRatesByCurrency already contains rate for {currency}-{date:yyyy-MMdd}. Source: {source}. Frequency: {frequency}");
+                    _logger?.LogInformation(
+                        "Updating rate for {currency} on {date:yyyy-MM-dd}: {oldRate} -> {newRate}. Source: {source}. Frequency: {frequency}",
+                        key.Currency, key.Date, savedRate, newRate, key.Source, key.Frequency);
+                    _rateCache[key] = newRate;
+                    return true;
                 }
-
                 return false;
             }
-            else
-            {
-                datesByCurrency.Add(date, newRate);
-                return true;
-            }
+
+            _rateCache[key] = newRate;
+            return true;
         }
 
         private Result<decimal> GetFxRate(
@@ -484,11 +464,18 @@ namespace ExchangeRate.Core
 
         private IReadOnlyDictionary<CurrencyTypes, Dictionary<DateTime, decimal>> GetRatesByCurrency(ExchangeRateSources source, ExchangeRateFrequencies frequency)
         {
-            if (!_fxRatesBySourceFrequencyAndCurrency.TryGetValue((source, frequency), out var ratesByCurrency))
+            var filtered = _rateCache
+                .Where(kvp => kvp.Key.Source == source && kvp.Key.Frequency == frequency)
+                .GroupBy(kvp => kvp.Key.Currency)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.ToDictionary(kvp => kvp.Key.Date, kvp => kvp.Value));
+
+            if (filtered.Count == 0)
                 throw new ExchangeRateException(
                     $"No exchange rates available for source {source} with frequency {frequency}");
 
-            return ratesByCurrency;
+            return filtered;
         }
     }
 
